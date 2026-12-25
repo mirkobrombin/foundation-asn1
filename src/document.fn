@@ -1,0 +1,503 @@
+package asn1
+
+import datetime
+import octets
+import std.format
+import std.text
+import vec
+
+// Tells whom the number of a tag belongs to.
+enum Class {
+    // ASN.1 itself.
+    Universal
+    // One application.
+    Application
+    // The place in the structure around it.
+    Context
+    // An organisation.
+    Private
+}
+
+// The numbers of the types of ASN.1 itself.
+enum Type {
+    // True or false.
+    Boolean
+    // A whole number of any size.
+    Integer
+    // A number of bits.
+    BitString
+    // Bytes.
+    OctetString
+    // Nothing.
+    Null
+    // The name of an object, such as `1.2.840.113549`.
+    ObjectIdentifier
+    // One of several values, as a number.
+    Enumerated
+    // A text in UTF-8.
+    UTF8String
+    // Values in a row.
+    Sequence
+    // Values in any order.
+    Set
+    // A text of digits and blanks.
+    NumericString
+    // A text of letters, digits and a few signs.
+    PrintableString
+    // A text of the old T.61 set.
+    T61String
+    // A text of ASCII.
+    IA5String
+    // A moment with two digits for the year.
+    UTCTime
+    // A moment with four digits for the year.
+    GeneralizedTime
+    // A text of visible ASCII.
+    VisibleString
+    // A text of 32 bits for each character.
+    UniversalString
+    // A text of 16 bits for each character.
+    BMPString
+    // A type that is not listed here, or one that is not of ASN.1 itself.
+    Other
+}
+
+fn typeOf(number u64) Type {
+    if number < 13 return early(number)
+    if number < 20 {
+        if number == 16 return .Sequence
+        if number == 17 return .Set
+        if number == 18 return .NumericString
+        if number == 19 return .PrintableString
+        return .Other
+    }
+    late(number)
+}
+
+fn early(number u64) Type {
+    if number == 1 return .Boolean
+    if number == 2 return .Integer
+    if number == 3 return .BitString
+    if number == 4 return .OctetString
+    if number == 5 return .Null
+    if number == 6 return .ObjectIdentifier
+    if number == 10 return .Enumerated
+    .UTF8String if number == 12 else .Other
+}
+
+fn late(number u64) Type {
+    if number == 20 return .T61String
+    if number == 22 return .IA5String
+    if number == 23 return .UTCTime
+    if number == 24 return .GeneralizedTime
+    if number == 26 return .VisibleString
+    if number == 28 return .UniversalString
+    .BMPString if number == 30 else .Other
+}
+
+// Bits, the first one the highest of the first byte.
+struct Bits {
+    // Holds the bytes with the bits.
+    Data octets.Octets
+    // Counts the bits. Those of the last byte that are not among them are
+    // zero.
+    Count usize
+
+    // Tells whether a bit is one, counted from zero. One past the end is
+    // not.
+    fn Has(self, place usize) bool {
+        if place >= self.Count return false
+        const byte = self.Data.At(place / 8)
+        const last u64 = 7
+        ((byte >> (last - u64.From(place % 8))) & 1) == 1
+    }
+}
+
+// Names a value of a document.
+struct Node {
+    index usize
+}
+
+struct item {
+    class u64
+    number u64
+    constructed bool
+    // Holds where the value starts, where its content does and where that
+    // ends.
+    start usize
+    from usize
+    end usize
+    // Holds where the value ends, which is later when a mark ends it.
+    last usize
+    inner vec.Words
+}
+
+// A value that was read, with the bytes it was read from.
+struct Document {
+    data octets.Octets
+    items vec.Vec<item>
+
+    // Returns the outermost value.
+    fn Root(self) Node {
+        Node { index = 0 }
+    }
+
+    // Counts the bytes of the outermost value.
+    fn Size(self) usize {
+        const item = self.item(self.Root())
+        item.last - item.start
+    }
+
+    fn item(self, node Node) item {
+        const found = self.items.At(node.index, copyItem) else {
+            panic("node of another document")
+        }
+        found
+    }
+
+    // Tells whom the tag of a value belongs to.
+    fn Class(self, node Node) Class {
+        const class = self.item(node).class
+        if class == 0 return .Universal
+        if class == 1 return .Application
+        if class == 2 return .Context
+        .Private
+    }
+
+    // Returns the number of the tag of a value.
+    fn Number(self, node Node) u64 {
+        self.item(node).number
+    }
+
+    // Tells the type of a value when its tag is one of ASN.1 itself.
+    fn Type(self, node Node) Type {
+        const item = self.item(node)
+        if item.class != 0 return .Other
+        typeOf(item.number)
+    }
+
+    // Tells whether a value holds others.
+    fn IsConstructed(self, node Node) bool {
+        self.item(node).constructed
+    }
+
+    // Counts the values inside a value.
+    fn Len(self, node Node) usize {
+        self.item(node).inner.Len()
+    }
+
+    // Finds a value inside another one by its place, counted from zero.
+    fn Item(self, node Node, place usize) Option<Node> {
+        const item = self.item(node)
+        const inner = item.inner.Copy()
+        if place >= inner.Len() return .None
+        .Some(Node { index = usize.From(inner.At(place)) })
+    }
+
+    // Finds the first value inside another one whose tag belongs to the
+    // structure and has this number, such as `[0]`.
+    fn Tagged(self, node Node, number u64) Option<Node> {
+        const item = self.item(node)
+        const inner = item.inner.Copy()
+        var at usize = 0
+        while at < inner.Len() {
+            const found = Node { index = usize.From(inner.At(at)) }
+            const other = self.item(found)
+            if other.class == 2 && other.number == number return .Some(found)
+            at += 1
+        }
+        .None
+    }
+
+    // Visits the values inside a value.
+    fn Each(self, node Node, visit fn(Node) void) void {
+        const item = self.item(node)
+        const inner = item.inner.Copy()
+        var at usize = 0
+        while at < inner.Len() {
+            visit(Node { index = usize.From(inner.At(at)) })
+            at += 1
+        }
+    }
+
+    // Returns the bytes of a value with its tag, as signatures cover them.
+    fn Raw(self, node Node) octets.Octets {
+        const item = self.item(node)
+        self.data.Part(item.start, item.last)
+    }
+
+    // Returns the bytes after the tag and the length of a value.
+    fn Content(self, node Node) octets.Octets {
+        const item = self.item(node)
+        self.data.Part(item.from, item.end)
+    }
+
+    // Returns the boolean a value is.
+    fn AsBool(self, node Node) Option<bool> {
+        if !isType(self, node, 1) return .None
+        .Some(self.data.At(self.item(node).from) != 0)
+    }
+
+    // Returns the whole number a value is, or nothing when it is another kind
+    // or outside 64 bits with a sign. Numbers of several values count too.
+    fn AsInteger(self, node Node) Option<i64> {
+        const data = self.AsNumber(node) else {
+            return .None
+        }
+        if data.Len() > 8 return .None
+        var bits = data.Big(0, data.Len())
+        if data.At(0) > 127 {
+            // The sign goes on in the bytes that are not there.
+            var at = data.Len()
+            const full u64 = 255
+            while at < 8 {
+                bits = bits | (full << (u64.From(at) * 8))
+                at += 1
+            }
+        }
+        .Some(octets.Signed(bits))
+    }
+
+    // Returns the bytes of a whole number of any size, the highest first, in
+    // two's complement: a positive one whose first bit is one has a zero byte
+    // before it.
+    fn AsNumber(self, node Node) Option<octets.Octets> {
+        if !isType(self, node, 2) && !isType(self, node, 10) return .None
+        .Some(self.Content(node))
+    }
+
+    // Returns the bytes that a value holds. For a tag of the structure they
+    // are its content.
+    fn AsBytes(self, node Node) Option<octets.Octets> {
+        const item = self.item(node)
+        if item.class == 0 && item.number != 4 return .None
+        if !item.constructed return .Some(self.Content(node))
+        if item.class != 0 return .None
+        .Some(self.joined(node))
+    }
+
+    // Puts the parts of a value together, which only BER has.
+    fn joined(self, node Node) octets.Octets {
+        const item = self.item(node)
+        if !item.constructed return self.Content(node)
+        var out = octets.New()
+        self.Each(node, fn(part Node) void capture(self, &out) {
+            out.Add(self.joined(part))
+        })
+        out
+    }
+
+    // Returns the bits that a value holds.
+    fn AsBits(self, node Node) Option<Bits> {
+        const item = self.item(node)
+        if item.class == 0 && item.number != 3 return .None
+        if item.constructed || item.from == item.end return .None
+        const unused = usize.From(self.data.At(item.from))
+        const data = self.data.Part(item.from + 1, item.end)
+        if unused > 7 || unused > data.Len() * 8 return .None
+        .Some(Bits { Data = data.Copy() Count = data.Len() * 8 - unused })
+    }
+
+    // Returns the name of an object, such as `1.2.840.113549`.
+    fn AsObject(self, node Node) Option<String> {
+        if !isType(self, node, 6) return .None
+        objectText(self.Content(node))
+    }
+
+    // Returns the text a value holds, whatever kind of text it is.
+    fn AsText(self, node Node) Option<String> {
+        match self.Type(node) {
+            UTF8String: self.joined(node).Text()
+            NumericString: asciiText(self.joined(node))
+            PrintableString: asciiText(self.joined(node))
+            IA5String: asciiText(self.joined(node))
+            VisibleString: asciiText(self.joined(node))
+            T61String: wideText(self.joined(node), 1)
+            BMPString: wideText(self.joined(node), 2)
+            UniversalString: wideText(self.joined(node), 4)
+            _: .None
+        }
+    }
+
+    // Returns the moment a value is.
+    fn AsTime(self, node Node) Option<datetime.Stamp> {
+        match self.Type(node) {
+            UTCTime: timeOf(self.joined(node), 2)
+            GeneralizedTime: timeOf(self.joined(node), 4)
+            _: .None
+        }
+    }
+}
+
+fn copyItem(item item) item {
+    item {
+        class = item.class
+        number = item.number
+        constructed = item.constructed
+        start = item.start
+        from = item.from
+        end = item.end
+        last = item.last
+        inner = item.inner.Copy()
+    }
+}
+
+fn isType(document Document, node Node, number u64) bool {
+    const item = document.item(node)
+    item.class == 0 && item.number == number && !item.constructed
+}
+
+fn asciiText(data octets.Octets) Option<String> {
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) > 127 return .None
+        at += 1
+    }
+    data.Text()
+}
+
+// Reads a text with some bytes for each character.
+fn wideText(data octets.Octets, size usize) Option<String> {
+    if data.Len() % size != 0 return .None
+    var out = text.NewBuilder()
+    var at usize = 0
+    while at < data.Len() {
+        const written = out.WriteCodePoint(data.Big(at, size)) else {
+            return .None
+        }
+        if !written return .None
+        at += size
+    }
+    const whole = out.Finish() else {
+        return .None
+    }
+    .Some(whole)
+}
+
+fn objectText(data octets.Octets) Option<String> {
+    // A last byte that says that more follow has lost the rest.
+    if data.IsEmpty() || data.At(data.Len() - 1) > 127 return .None
+    var out = ""
+    var number u64 = 0
+    var at usize = 0
+    while at < data.Len() {
+        const byte = data.At(at)
+        at += 1
+        if number >> 57 != 0 return .None
+        number = (number << 7) | (byte & 127)
+        if byte > 127 {
+            continue
+        }
+        if out == "" {
+            out = firstParts(number)
+        } else {
+            out += "." + format.U64(number)
+        }
+        number = 0
+    }
+    .Some(out)
+}
+
+// Returns the first two parts of a name, which share a number.
+fn firstParts(number u64) String {
+    if number < 80 {
+        return format.U64(number / 40) + "." + format.U64(number % 40)
+    }
+    "2." + format.U64(number - 80)
+}
+
+// Reads the two digits at a position.
+fn pair(data octets.Octets, at usize) i64 {
+    const none i64 = -1
+    if at + 2 > data.Len() return none
+    const high = data.At(at)
+    const low = data.At(at + 1)
+    if high < 48 || high > 57 || low < 48 || low > 57 return none
+    octets.Signed((high - 48) * 10 + low - 48)
+}
+
+fn timeOf(data octets.Octets, digits usize) Option<datetime.Stamp> {
+    var year = pair(data, 0)
+    if year < 0 return .None
+    if digits == 4 {
+        const rest = pair(data, 2)
+        if rest < 0 return .None
+        year = year * 100 + rest
+    } else {
+        const late = year > 49
+        year += 1900 if late else 2000
+    }
+    const date = datetime.NewDate(
+        year,
+        pair(data, digits),
+        pair(data, digits + 2)
+    ) else {
+        return .None
+    }
+    const clock = clockAt(data, digits + 4) else {
+        return .None
+    }
+    const offset = offsetAt(data, clock.end) else {
+        return .None
+    }
+    .Some(datetime.Combine(date, clock.time, offset))
+}
+
+struct clock {
+    time datetime.Clock
+    // Holds where the time ends.
+    end usize
+}
+
+fn clockAt(data octets.Octets, start usize) Option<clock> {
+    var at = start + 4
+    var second = pair(data, at)
+    if second < 0 {
+        second = 0
+    } else {
+        at += 2
+    }
+    const fraction = fractionAt(data, at)
+    const time = datetime.NewClock(
+        pair(data, start),
+        pair(data, start + 2),
+        second,
+        fraction.nanosecond
+    ) else {
+        return .None
+    }
+    .Some(clock { time = time end = at + fraction.used })
+}
+
+struct fraction {
+    nanosecond i64
+    used usize
+}
+
+fn fractionAt(data octets.Octets, start usize) fraction {
+    var out = fraction { nanosecond = 0 used = 0 }
+    if start >= data.Len() || data.At(start) != 46 return out
+    out.used = 1
+    var place i64 = 100000000
+    while start + out.used < data.Len() {
+        const code = data.At(start + out.used)
+        if code < 48 || code > 57 return out
+        out.nanosecond += octets.Signed(code - 48) * place
+        place = place / 10
+        out.used += 1
+    }
+    out
+}
+
+// Reads the `Z` or the difference from UTC at the end of a moment.
+fn offsetAt(data octets.Octets, at usize) Option<i64> {
+    if at >= data.Len() return .None
+    const sign = data.At(at)
+    if sign == 90 && at + 1 == data.Len() return .Some(0)
+    if (sign != 43 && sign != 45) || at + 5 != data.Len() return .None
+    const hours = pair(data, at + 1)
+    const minutes = pair(data, at + 3)
+    if hours < 0 || minutes < 0 || minutes > 59 return .None
+    const seconds = hours * 3600 + minutes * 60
+    .Some(-seconds if sign == 45 else seconds)
+}

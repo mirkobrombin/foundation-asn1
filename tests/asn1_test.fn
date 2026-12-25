@@ -1,0 +1,360 @@
+package asn1
+
+import datetime
+import octets
+import std.format
+import std.fs
+import std.parse
+import std.text
+
+fn hex(value String) octets.Octets {
+    const out = octets.FromHex(value) else {
+        panic("not hexadecimal: " + value)
+    }
+    out
+}
+
+fn word(&from octets.Reader) String {
+    var out = ""
+    while true {
+        const part = from.Text(1) else {
+            panic("cases are cut short")
+        }
+        if part == " " || part == "\n" return out
+        out += part
+    }
+    out
+}
+
+fn number(&from octets.Reader) usize {
+    const value = parse.Usize(word(&from)) else {
+        panic("size")
+    }
+    value
+}
+
+fn take(&from octets.Reader, size usize) octets.Octets {
+    const part = from.Take(size) else {
+        panic("cases are cut short")
+    }
+    part
+}
+
+// Lists the values as the generator does.
+fn listed(document Document, node Node, depth i32) String {
+    const item = document.item(node)
+    const size = format.Usize(item.end - item.from)
+    const kind = "cons" if item.constructed else "prim"
+    const known = document.data.At(item.from - 1) != 128 || item.from -
+        item.start != 2 || !item.constructed
+    var out = format.Usize(item.start) + " " + format.I32(depth) + " " +
+        format.Usize(item.from - item.start) + " "
+    out += size if known else "inf"
+    out += " " + kind + "\n"
+    document.Each(node, fn(inner Node) void capture(document, depth, &out) {
+        out += listed(document, inner, depth + 1)
+    })
+    if !known {
+        // The mark at the end is a value to the generator.
+        out += format.Usize(item.end) + " " + format.I32(depth + 1) +
+            " 2 0 prim\n"
+    }
+    out
+}
+
+// Writes a value again from its parts.
+fn copied(document Document, node Node, &into Writer) void {
+    const item = document.item(node)
+    if !item.constructed {
+        into.Raw(document.Raw(node))
+        return
+    }
+    if item.class == 2 {
+        into.StartTagged(item.number)
+    } else {
+        if item.number == 17 {
+            into.StartSet()
+        } else {
+            into.StartSequence()
+        }
+    }
+    document.Each(node, fn(inner Node) void capture(document, &into) {
+        copied(document, inner, &into)
+    })
+    into.End()
+}
+
+test "certificates and keys have the values that another reader finds" {
+    const file = fs.ReadBytesSync("testdata/values.bin", 1048576) else {
+        panic("cannot read the cases")
+    }
+    const held = octets.FromBytes(file)
+    var from = octets.Read($held)
+    var seen = 0
+    while from.Left() > 0 {
+        const name = word(&from)
+        const strict = number(&from) == 1
+        const size = number(&from)
+        const listSize = number(&from)
+        const data = take(&from, size)
+        const want = take(&from, listSize).Text() else {
+            panic("list")
+        }
+        const document = ParseBER(data) else reason {
+            panic(name + ": " + reason)
+        }
+        const got = listed(document, document.Root(), 0)
+        if got != want {
+            panic(name + ": got\n" + got + "\nnot\n" + want)
+        }
+        match Parse(data) {
+            Ok(same): {
+                expect(strict)
+                var out = NewWriter()
+                copied(same, same.Root(), &out)
+                const again = out.Finish() else reason {
+                    panic(reason)
+                }
+                expect(again.Equal(data))
+            }
+            Err(reason): {
+                if strict {
+                    panic(name + ": " + reason)
+                }
+            }
+        }
+        seen += 1
+    }
+    expect(seen == 19)
+}
+
+test "damage never does more than fail" {
+    const file = fs.ReadBytesSync("testdata/values.bin", 1048576) else {
+        panic("cannot read the cases")
+    }
+    const held = octets.FromBytes(file)
+    var from = octets.Read($held)
+    discard word(&from)
+    discard number(&from)
+    const size = number(&from)
+    discard number(&from)
+    const data = take(&from, size)
+    var at usize = 0
+    while at < size {
+        match ParseBER(data.Part(0, at)) {
+            Ok(document): panic("read a part")
+            Err(reason): {}
+        }
+        var bent = data.Copy()
+        bent.Set(at, bent.At(at) ^ 133)
+        match ParseBER(bent) {
+            Ok(document): {
+                discard listed(document, document.Root(), 0)
+            }
+            Err(reason): expect(text.StartsWith(reason, "byte "))
+        }
+        at += 1
+    }
+}
+
+test "DER has one form only" {
+    const wrong = [
+        "", "02", "0201", "020200", "0200", "02020001", "0202ff80",
+        "02810101", "0282000101", "010101", "01020000", "050100", "0600",
+        "060180", "06022a8001", "0300", "030108", "03020101", "0301ff",
+        "3003020101", "30800201010000", "1000", "2203040100", "1f1e00",
+        "1f801f00", "020101020102", "24050403010203", "3084ffffffff"
+    ]
+    for value in wrong {
+        match Parse(hex(value)) {
+            Ok(document): {
+                if value != "3003020101" {
+                    panic("took " + value)
+                }
+            }
+            Err(reason): expect(text.StartsWith(reason, "byte "))
+        }
+    }
+    const loose = ParseBER(hex("248004010104020203" + "0000")) else reason {
+        panic(reason)
+    }
+    const joined = loose.AsBytes(loose.Root()) else {
+        panic("no bytes")
+    }
+    expect(joined.Hex() == "010203")
+}
+
+fn one(write fn(&Writer) void) String {
+    var out = NewWriter()
+    write(&out)
+    match out.Finish() {
+        Ok(data): data.Hex()
+        Err(reason): text.Copy(reason)
+    }
+}
+
+fn integerText(value i64) String {
+    var out = NewWriter()
+    out.Integer(value)
+    const data = out.Finish() else reason {
+        panic(reason)
+    }
+    const document = Parse(data) else reason {
+        panic(reason)
+    }
+    const back = document.AsInteger(document.Root()) else {
+        panic("no integer")
+    }
+    expect(back == value)
+    data.Hex()
+}
+
+test "numbers are as short as they can be" {
+    expect(integerText(0) == "020100" && integerText(127) == "02017f")
+    expect(integerText(128) == "02020080" && integerText(-128) == "020180")
+    expect(integerText(-129) == "0202ff7f" && integerText(256) == "02020100")
+    expect(integerText(9223372036854775807) == "02087fffffffffffffff")
+    expect(integerText(-9223372036854775808) == "02088000000000000000")
+    expect(one(fn(&out Writer) void {
+        out.Unsigned(hex("0000ff01"))
+    }) == "020300ff01")
+    expect(one(fn(&out Writer) void {
+        out.Unsigned(octets.New())
+    }) == "020100")
+}
+
+fn objectOf(value String) String {
+    const document = Parse(hex(value)) else reason {
+        panic(reason)
+    }
+    const name = document.AsObject(document.Root()) else {
+        return "none"
+    }
+    name
+}
+
+test "objects have names" {
+    expect(objectOf("06062a864886f70d") == "1.2.840.113549")
+    expect(objectOf("0603883703") == "2.999.3")
+    expect(objectOf("0601" + "27") == "0.39")
+    expect(objectOf("060b2affffffffffffffffff7f") == "none")
+    const cut = ParseBER(hex("06032a8648")) else reason {
+        panic(reason)
+    }
+    expect(cut.AsObject(cut.Root()).IsSome())
+    const lost = ParseBER(hex("06022a86")) else reason {
+        panic(reason)
+    }
+    expect(lost.AsObject(lost.Root()).IsNone())
+    for name in ["1.2.840.113549", "2.999.3", "0.39", "2.5.29.17"] {
+        const written = one(fn(&out Writer) void capture(name) {
+            out.Object(name)
+        })
+        expect(objectOf(written) == name)
+    }
+    for name in ["1", "3.1", "1.40", "", "1..2", "1.2.x", "1.2."] {
+        const written = one(fn(&out Writer) void capture(name) {
+            out.Object(name)
+        })
+        expect(text.EndsWith(written, "is not the name of an object"))
+    }
+}
+
+fn momentOf(kind String, value String) String {
+    var data = hex(kind)
+    data.Push(text.ByteLen(value))
+    data.AddText(value)
+    const document = Parse(data) else reason {
+        panic(reason)
+    }
+    const moment = document.AsTime(document.Root()) else {
+        return "none"
+    }
+    moment.Text()
+}
+
+test "moments are read and written" {
+    expect(momentOf("17", "991231235959Z") == "1999-12-31T23:59:59Z")
+    expect(momentOf("17", "4912312359Z") == "2049-12-31T23:59:00Z")
+    expect(
+        momentOf("17", "500101000000+0130") == "1950-01-01T00:00:00+01:30"
+    )
+    expect(
+        momentOf("18", "20240229120000.25Z") == "2024-02-29T12:00:00.25Z"
+    )
+    for wrong in ["20230229120000Z", "20240101", "2024010112", "x", ""] {
+        expect(momentOf("18", wrong) == "none")
+    }
+    const written = one(fn(&out Writer) void {
+        out.Time(datetime.FromUnix(1700000000))
+        out.Time(datetime.FromUnix(2524608000))
+    })
+    expect(
+        written ==
+        octets.FromText("\0").Part(0, 0).Hex() +
+        "170d" + octets.FromText("231114221320Z").Hex() + "180f" +
+        octets.FromText("20500101000000Z").Hex()
+    )
+}
+
+test "structures are written" {
+    const written = one(fn(&out Writer) void {
+        out.StartSequence()
+        out.StartSet()
+        out.Integer(2)
+        out.Integer(1)
+        out.End()
+        out.StartTagged(3)
+        out.StartBytes()
+        out.Flags(0x05)
+        out.Flags(0)
+        out.End()
+        out.End()
+        out.Implicit(2)
+        out.IA5("a.b")
+        out.Implicit(40)
+        out.Null()
+        out.StartBits()
+        out.Bool(true)
+        out.End()
+        out.Printable("A b")
+        out.UTF8("è")
+        out.End()
+    })
+    expect(
+        written ==
+        "302a3106020101020102a3090407030205a0030100" +
+        "8203612e62" + "9f2800" + "0304000101ff" + "1303412062" +
+        "0c02c3a8"
+    )
+    expect(one(fn(&out Writer) void {
+        out.Printable("a@b")
+    }) == "\"a@b\" is not printable")
+    expect(one(fn(&out Writer) void {
+        out.StartSet()
+    }) == "a structure is not ended")
+    expect(one(fn(&out Writer) void {
+        out.Implicit(1)
+    }) == "a tag has no value")
+    expect(one(fn(&out Writer) void {
+        out.End()
+    }) == "nothing is open")
+}
+
+test "bits and old texts are read" {
+    const document = Parse(hex("030205a0")) else reason {
+        panic(reason)
+    }
+    const bits = document.AsBits(document.Root()) else {
+        panic("no bits")
+    }
+    expect(bits.Count == 3 && bits.Has(0) && !bits.Has(1) && bits.Has(2))
+    expect(!bits.Has(3) && !bits.Has(99))
+    const wide = Parse(hex("1e0420ac0041")) else reason {
+        panic(reason)
+    }
+    const letters = wide.AsText(wide.Root()) else {
+        panic("no text")
+    }
+    expect(letters == "€A")
+}

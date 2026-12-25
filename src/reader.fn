@@ -1,0 +1,278 @@
+package asn1
+
+import octets
+import std.format
+import vec
+
+struct reader {
+    data octets.Octets
+    items vec.Vec<item>
+    at usize
+    // Tells whether only the one form that DER allows is right.
+    strict bool
+    depth i32
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = "byte " + format.Usize(self.at) + ": " + reason
+        }
+    }
+
+    fn ok(self) bool {
+        self.wrong == ""
+    }
+
+    fn byte(&self, end usize) u64 {
+        if self.at >= end {
+            self.fail("data ends too early")
+            return 0
+        }
+        self.at += 1
+        self.data.At(self.at - 1)
+    }
+
+    // Reads the number of a tag that does not fit in its first byte.
+    fn number(&self, end usize) u64 {
+        var out u64 = 0
+        var more = true
+        while more && self.ok() {
+            const byte = self.byte(end)
+            if out >> 57 != 0 || (out == 0 && byte == 128) {
+                self.fail("bad tag")
+            }
+            out = ((out & 0xFFFFFFFFFFFFFF) << 7) | (byte & 127)
+            more = byte > 127
+        }
+        if out < 31 {
+            self.fail("tag is written too long")
+        }
+        out
+    }
+
+    // Reads a length. Returns nothing when a mark ends the value instead.
+    fn length(&self, end usize) Option<usize> {
+        const first = self.byte(end)
+        if first < 128 return .Some(usize.From(first))
+        if first == 128 {
+            if self.strict {
+                self.fail("length is missing")
+            }
+            return .None
+        }
+        const size = usize.From(first - 128)
+        if size > end - self.at {
+            self.fail("data ends too early")
+            return .Some(0)
+        }
+        // DER has no zeros before a length, and none below 128 here.
+        const long = self.data.At(self.at) == 0
+        var out u64 = 0
+        var left = size
+        while left > 0 && self.ok() {
+            if out >> 48 != 0 {
+                self.fail("length is too large")
+            }
+            out = ((out & 0xFFFFFFFFFFFF) << 8) | self.byte(end)
+            left -= 1
+        }
+        if self.strict && (out < 128 || long) {
+            self.fail("length is written too long")
+        }
+        .Some(usize.From(out))
+    }
+
+    // Reads a value that ends at a position at the latest, and returns its
+    // place among all.
+    fn value(&self, end usize) usize {
+        self.depth += 1
+        if self.depth > 100 {
+            self.fail("values nest too deeply")
+        }
+        const start = self.at
+        const first = self.byte(end)
+        var number = first & 31
+        if number == 31 {
+            number = self.number(end)
+        }
+        const size = self.length(end)
+        const index = self.items.Len()
+        var item = item {
+            class = first >> 6
+            number = number
+            constructed = (first & 32) != 0
+            start = start
+            from = self.at
+            end = self.at
+            last = self.at
+            inner = vec.NewWords()
+        }
+        self.items.Push(copyItem(item))
+        match size {
+            Some(count): self.definite(&item, count, end)
+            None: self.open(&item, end)
+        }
+        if self.ok() && self.strict {
+            self.check(item)
+        }
+        discard self.items.Put(index, $item)
+        self.depth -= 1
+        index
+    }
+
+    fn definite(&self, &item item, size usize, end usize) void {
+        if !self.ok() return
+        if size > end - self.at {
+            self.fail("data ends too early")
+            return
+        }
+        item.end = self.at + size
+        item.last = item.end
+        while item.constructed && self.at < item.end && self.ok() {
+            const inner = self.value(item.end)
+            item.inner.Push(u64.From(inner))
+        }
+        self.at = item.end
+    }
+
+    // Reads values up to the mark that ends a value without a length.
+    fn open(&self, &item item, end usize) void {
+        if !item.constructed {
+            self.fail("length is missing")
+        }
+        while self.ok() {
+            if end - self.at < 2 {
+                self.fail("data ends too early")
+                return
+            }
+            if self.data.Big(self.at, 2) == 0 {
+                item.end = self.at
+                self.at += 2
+                item.last = self.at
+                return
+            }
+            const inner = self.value(end)
+            item.inner.Push(u64.From(inner))
+        }
+    }
+
+    // Checks what DER asks of the types of ASN.1 itself.
+    fn check(&self, item item) void {
+        if item.class != 0 return
+        const many = item.number == 16 || item.number == 17
+        const known = item.number != 8 && item.number != 11
+        if known && many != item.constructed {
+            self.fail("value has the wrong form")
+            return
+        }
+        if item.constructed return
+        const size = item.end - item.from
+        const wrong = contentFault(self.data, item.number, item.from, size)
+        if wrong != "" {
+            self.fail(wrong)
+        }
+    }
+}
+
+// Tells what is wrong with the content of a value, or returns an empty text.
+fn contentFault(
+    data octets.Octets,
+    number u64,
+    from usize,
+    size usize
+) String {
+    var first u64 = 0
+    if size > 0 {
+        first = data.At(from)
+    }
+    if number == 1 && (size != 1 || (first != 0 && first != 255)) {
+        return "boolean is neither 00 nor FF"
+    }
+    if number == 2 || number == 10 return integerFault(data, from, size)
+    if number == 3 return bitsFault(data, from, size)
+    if number == 5 && size != 0 return "null has content"
+    if number == 6 return objectFault(data, from, size)
+    ""
+}
+
+fn integerFault(data octets.Octets, from usize, size usize) String {
+    if size == 0 return "integer is empty"
+    if size == 1 return ""
+    const start = data.Big(from, 2) >> 7
+    if start == 0 || start == 511 return "integer is written too long"
+    ""
+}
+
+fn bitsFault(data octets.Octets, from usize, size usize) String {
+    if size == 0 return "bits have no count"
+    const unused = data.At(from)
+    if unused == 0 return ""
+    const one u64 = 1
+    const last = data.At(from + size - 1)
+    if unused > 7 || size == 1 || (last & ((one << unused) - 1)) != 0 {
+        return "bits that do not count are not zero"
+    }
+    ""
+}
+
+fn objectFault(data octets.Octets, from usize, size usize) String {
+    if size == 0 return "object has no name"
+    if data.At(from + size - 1) > 127 return "object is cut short"
+    var at usize = 0
+    var fresh = true
+    while at < size {
+        const byte = data.At(from + at)
+        if fresh && byte == 128 return "object is written too long"
+        fresh = byte < 128
+        at += 1
+    }
+    ""
+}
+
+fn read(data octets.Octets, strict bool) Result<Document, String> {
+    var work = reader {
+        data = data.Copy()
+        items = vec.New<item>()
+        at = 0
+        strict = strict
+        depth = 0
+        wrong = ""
+    }
+    discard work.value(data.Len())
+    const reader { data as held items wrong at strict as mode depth } = work
+    if wrong != "" return .Err(wrong)
+    .Ok(Document { data = held items = items })
+}
+
+fn whole($read Result<Document, String>, size usize) Result<Document, String> {
+    const document = read else reason {
+        return .Err(reason)
+    }
+    if document.Size() < size {
+        return .Err(
+            "byte " + format.Usize(document.Size()) + ": there is more data"
+        )
+    }
+    .Ok(document)
+}
+
+// Reads bytes that hold one value in DER, the form of certificates and keys.
+// Anything but the one form that DER allows is refused, except that the order
+// in sets is not checked.
+fn Parse(data octets.Octets) Result<Document, String> {
+    const found = read(data, true)
+    whole($found, data.Len())
+}
+
+// Reads the value in DER that some bytes start with. `Size` tells where the
+// rest starts.
+fn ParseFirst(data octets.Octets) Result<Document, String> {
+    read(data, true)
+}
+
+// Reads bytes that hold one value in BER, which allows several forms, as
+// directories and old signatures use it.
+fn ParseBER(data octets.Octets) Result<Document, String> {
+    const found = read(data, false)
+    whole($found, data.Len())
+}

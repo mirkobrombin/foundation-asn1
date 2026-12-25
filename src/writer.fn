@@ -1,0 +1,394 @@
+package asn1
+
+import datetime
+import octets
+import std.format
+import std.parse
+import std.text
+import vec
+
+struct level {
+    tag octets.Octets
+    set bool
+    // Tells whether the content becomes bytes of the value around it.
+    bits bool
+    parts vec.Vec<octets.Octets>
+}
+
+// Writes DER value by value. Every value goes into the structure that was
+// started last. A mistake in the calls is told by `Finish`.
+struct Writer {
+    out octets.Octets
+    open vec.Vec<level>
+    // Holds the number of the tag that takes the place of the next one.
+    instead Option<u64>
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = text.Copy(reason)
+        }
+    }
+
+    fn put(&self, $value octets.Octets) void {
+        if self.open.IsEmpty() {
+            self.out.Add(value)
+            return
+        }
+        const last = self.open.Len() - 1
+        discard self.open.Edit(last, fn(&level level) void capture(value) {
+            level.parts.Push(value.Copy())
+        })
+    }
+
+    // Returns the tag of the next value, given that of its type.
+    fn tag(&self, number u64, constructed bool) octets.Octets {
+        const instead = replace self.instead with .None
+        match instead {
+            Some(chosen): tagBytes(2, chosen, constructed)
+            None: tagBytes(0, number, constructed)
+        }
+    }
+
+    fn primitive(&self, number u64, content octets.Octets) void {
+        var out = self.tag(number, false)
+        pushLength(&out, content.Len())
+        out.Add(content)
+        self.put($out)
+    }
+
+    // Gives the next value a tag of the structure in place of its own, which
+    // ASN.1 calls implicit.
+    fn Implicit(&self, number u64) void {
+        self.instead = .Some(number)
+    }
+
+    // Puts a boolean.
+    fn Bool(&self, value bool) void {
+        var content = octets.New()
+        content.Push(255 if value else 0)
+        self.primitive(1, content)
+    }
+
+    // Puts a whole number.
+    fn Integer(&self, value i64) void {
+        self.primitive(2, integerBytes(value))
+    }
+
+    // Puts a whole number of any size that is not below zero, given by its
+    // bytes, the highest first.
+    fn Unsigned(&self, value octets.Octets) void {
+        var start usize = 0
+        while start < value.Len() && value.At(start) == 0 {
+            start += 1
+        }
+        var content = octets.New()
+        if start == value.Len() || value.At(start) > 127 {
+            content.Push(0)
+        }
+        content.AddPart(value, start, value.Len())
+        self.primitive(2, content)
+    }
+
+    // Puts one of several values, as a number.
+    fn Enumerated(&self, value i64) void {
+        self.primitive(10, integerBytes(value))
+    }
+
+    // Puts bytes.
+    fn Bytes(&self, value octets.Octets) void {
+        self.primitive(4, value)
+    }
+
+    // Puts whole bytes as bits, as signatures and keys are written.
+    fn Bits(&self, value octets.Octets) void {
+        var content = octets.New()
+        content.Push(0)
+        content.Add(value)
+        self.primitive(3, content)
+    }
+
+    // Puts flags as bits, the lowest bit of the number first, without the
+    // zeros at the end.
+    fn Flags(&self, value u64) void {
+        var content = octets.New()
+        content.Push(0)
+        var rest = value
+        while rest != 0 {
+            var byte u64 = 0
+            var place = 0
+            while place < 8 {
+                byte = (byte << 1) | (rest & 1)
+                rest = rest >> 1
+                place += 1
+            }
+            content.Push(byte)
+        }
+        if value != 0 {
+            var last = content.At(content.Len() - 1)
+            while (last & 1) == 0 {
+                last = last >> 1
+                content.Set(0, content.At(0) + 1)
+            }
+        }
+        self.primitive(3, content)
+    }
+
+    // Puts a null.
+    fn Null(&self) void {
+        self.primitive(5, octets.New())
+    }
+
+    // Puts the name of an object, such as `1.2.840.113549`.
+    fn Object(&self, name String) void {
+        const content = objectBytes(name) else {
+            self.fail("\"" + name + "\" is not the name of an object")
+            return
+        }
+        self.primitive(6, content)
+    }
+
+    // Puts a text in UTF-8.
+    fn UTF8(&self, value String) void {
+        self.primitive(12, octets.FromText(value))
+    }
+
+    // Puts a text of letters, digits, blanks and the signs `'()+,-./:=?`.
+    fn Printable(&self, value String) void {
+        const content = octets.FromText(value)
+        var at usize = 0
+        while at < content.Len() {
+            if !isPrintable(content.At(at)) {
+                self.fail("\"" + value + "\" is not printable")
+            }
+            at += 1
+        }
+        self.primitive(19, content)
+    }
+
+    // Puts a text of ASCII, such as an address.
+    fn IA5(&self, value String) void {
+        if asciiText(octets.FromText(value)).IsNone() {
+            self.fail("\"" + value + "\" is not ASCII")
+        }
+        self.primitive(22, octets.FromText(value))
+    }
+
+    // Puts a moment, in UTC and without parts of a second. Certificates write
+    // the years from 1950 to 2049 with two digits, and so does this.
+    fn Time(&self, value datetime.Stamp) void {
+        const moment = datetime.FromUnix(value.Unix)
+        const date = moment.Date()
+        const clock = moment.Clock()
+        if date.Year < 0 || date.Year > 9999 {
+            self.fail("year has more than four digits")
+            return
+        }
+        const short = date.Year > 1949 && date.Year < 2050
+        var written = ""
+        if !short {
+            written = two(date.Year / 100)
+        }
+        written += two(date.Year % 100) + two(date.Month) + two(date.Day) +
+            two(clock.Hour) + two(clock.Minute) + two(clock.Second) + "Z"
+        self.primitive(23 if short else 24, octets.FromText(written))
+    }
+
+    // Puts a value that is DER already, as it is.
+    fn Raw(&self, value octets.Octets) void {
+        self.put(value.Copy())
+    }
+
+    fn start(&self, $tag octets.Octets, set bool, bits bool) void {
+        self.open.Push(level {
+            tag = tag
+            set = set
+            bits = bits
+            parts = vec.New<octets.Octets>()
+        })
+    }
+
+    // Starts values in a row. What follows goes into them up to `End`.
+    fn StartSequence(&self) void {
+        const tag = self.tag(16, true)
+        self.start($tag, false, false)
+    }
+
+    // Starts a set, which `End` puts in the order that DER asks for.
+    fn StartSet(&self) void {
+        const tag = self.tag(17, true)
+        self.start($tag, true, false)
+    }
+
+    // Starts a tag of the structure around other values, which ASN.1 calls
+    // explicit.
+    fn StartTagged(&self, number u64) void {
+        const tag = tagBytes(2, number, true)
+        self.start($tag, false, false)
+    }
+
+    // Starts bytes that hold DER themselves, as extensions of certificates
+    // do.
+    fn StartBytes(&self) void {
+        const tag = self.tag(4, false)
+        self.start($tag, false, false)
+    }
+
+    // Starts bits that hold DER themselves, as public keys do.
+    fn StartBits(&self) void {
+        const tag = self.tag(3, false)
+        self.start($tag, false, true)
+    }
+
+    // Ends what was started last.
+    fn End(&self) void {
+        const last = self.open.Pop() else {
+            self.fail("nothing is open")
+            return
+        }
+        const level { tag set bits parts } = last
+        var sorted = parts
+        if set {
+            sorted.Sort(fn(left octets.Octets, right octets.Octets) i32 {
+                left.Compare(right)
+            })
+        }
+        var content = octets.New()
+        if bits {
+            content.Push(0)
+        }
+        sorted.Each(
+            fn(index usize, part octets.Octets) void capture(&content) {
+                content.Add(part)
+            }
+        )
+        var out = tag
+        pushLength(&out, content.Len())
+        out.Add(content)
+        self.put($out)
+    }
+
+    // Returns the bytes. The error tells which call had no place.
+    fn Finish(&self) Result<octets.Octets, String> {
+        if !self.open.IsEmpty() {
+            self.fail("a structure is not ended")
+        }
+        if self.instead.IsSome() {
+            self.fail("a tag has no value")
+        }
+        if self.wrong != "" return .Err(text.Copy(self.wrong))
+        const out = replace self.out with octets.New()
+        .Ok(out)
+    }
+}
+
+fn tagBytes(class u64, number u64, constructed bool) octets.Octets {
+    var out = octets.New()
+    const form u64 = 32 if constructed else 0
+    if number < 31 {
+        out.Push(class * 64 + form + number)
+        return out
+    }
+    out.Push(class * 64 + form + 31)
+    pushGroups(&out, number)
+    out
+}
+
+// Writes a number in groups of seven bits, the highest first.
+fn pushGroups(&out octets.Octets, number u64) void {
+    var shift u64 = 0
+    while shift < 63 && number >> (shift + 7) != 0 {
+        shift += 7
+    }
+    while shift > 0 {
+        out.Push(((number >> shift) & 127) | 128)
+        shift -= 7
+    }
+    out.Push(number & 127)
+}
+
+fn pushLength(&out octets.Octets, size usize) void {
+    const number = u64.From(size)
+    if number < 128 {
+        out.Push(number)
+        return
+    }
+    var count usize = 1
+    while number >> (u64.From(count) * 8) != 0 {
+        count += 1
+    }
+    out.Push(u64.From(count) + 128)
+    out.PushBig(number, count)
+}
+
+fn integerBytes(value i64) octets.Octets {
+    var whole = octets.New()
+    whole.PushBig(octets.Unsigned(value), 8)
+    var start usize = 0
+    // A byte is not needed when the next one starts with the same sign.
+    while start < 7 {
+        const sign = whole.Big(start, 2) >> 7
+        if sign != 0 && sign != 511 {
+            break
+        }
+        start += 1
+    }
+    whole.Part(start, 8)
+}
+
+fn isPrintable(code u64) bool {
+    if code >= 65 && code <= 90 return true
+    if code >= 97 && code <= 122 return true
+    // The signs from `'` to `:` but for the star, which are the digits too.
+    if code >= 39 && code <= 58 return code != 42
+    code == 32 || code == 61 || code == 63
+}
+
+fn two(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}
+
+fn objectBytes(name String) Option<octets.Octets> {
+    var out = octets.New()
+    var rest = name + "."
+    var count = 0
+    var first u64 = 0
+    while rest != "" {
+        const dot = text.Find(rest, ".") else {
+            return .None
+        }
+        const part = text.Slice(rest, 0, dot) else {
+            return .None
+        }
+        const number = parse.U64(part) else {
+            return .None
+        }
+        if count == 0 {
+            if number > 2 return .None
+            first = number * 40
+        } else {
+            if count == 1 && first < 80 && number > 39 return .None
+            if number >> 56 != 0 return .None
+            pushGroups(&out, number + first)
+            first = 0
+        }
+        count += 1
+        const left = text.Slice(rest, dot + 1, text.ByteLen(rest)) else {
+            return .None
+        }
+        rest = left
+    }
+    if count < 2 return .None
+    .Some(out)
+}
+
+// Makes a writer. Several values after another are possible.
+fn NewWriter() Writer {
+    Writer {
+        out = octets.New()
+        open = vec.New<level>()
+        instead = .None
+        wrong = ""
+    }
+}

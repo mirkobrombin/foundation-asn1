@@ -1,0 +1,9 @@
+format foundation.lock/v1
+root asn1 0.1.0
+target linux
+package datetime 0.1.0 sha256:68c7e354430ac52f1e4632cbb7c4bcabe102d72b40c1ff8be54fb95935bdee94 registry foundation
+package octets 0.1.2 sha256:6fbd7d2185dda3d364a6ca64c6ab3f44ce1077075bf66ac3a1ce788deb78768f registry foundation
+package vec 0.1.1 sha256:807efa5e5ae85ba623be9be18ddd394d797cafe400a2fd752afbc3e5842d3bbb registry foundation
+edge asn1 datetime
+edge asn1 octets
+edge asn1 vec
